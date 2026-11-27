@@ -1,0 +1,11 @@
+<!doctype html>
+<!-- MomSakhi used to live at /web/. It now lives at the site root, so old links
+     like .../web/#home must keep working: JS keeps the #route (meta refresh alone
+     would drop it), and the meta refresh is the no-JS fallback. -->
+<meta charset="utf-8">
+<title>MomSakhi</title>
+<meta name="robots" content="noindex">
+<link rel="canonical" href="../">
+<script>location.replace("../" + location.hash);</script>
+<meta http-equiv="refresh" content="0; url=../">
+<p><a href="../">Open MomSakhi</a></p>

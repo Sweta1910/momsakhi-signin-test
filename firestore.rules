@@ -1,0 +1,329 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Moderators are listed in /moderators/{uid}. Those docs are created BY HAND in the
+    // Firebase console only -- no client can ever write them (see /moderators below).
+    function isModerator() {
+      return request.auth != null &&
+             exists(/databases/$(database)/documents/moderators/$(request.auth.uid));
+    }
+
+    // ---- Open beta: invite gate removed (2026-10-14).
+    // Any Google-signed-in mom is a member (moderators included). The /invites and
+    // /members match blocks below stay active as legacy, so existing data, old
+    // ?invite= links and the optional Moderation > Invite codes UI don't throw.
+    // Posts, replies, reactions, reports, profiles and anon-author records all need
+    // isMember(), i.e. a signed-in mom: signed-out visitors still read nothing.
+    function isMember() {
+      return request.auth != null;
+    }
+    // Codes look like SAKHI-7F3KQ9: no 0/O/1/I so they can be read out loud.
+    function validCode(code) { return code is string && code.matches('^SAKHI-[A-HJ-NP-Z2-9]{6}$'); }
+    function inviteOpen(d) {
+      return d.uses < d.maxUses &&
+             (d.get('expiresAt', null) == null || request.time < d.expiresAt);
+    }
+    // Member side: the invite named by the new member doc exists, was open before
+    // this write, and its uses moves by exactly +1 in this same write.
+    function redeemedWith(code) {
+      let inv = /databases/$(database)/documents/invites/$(code);
+      return validCode(code) && exists(inv) && inviteOpen(get(inv).data) &&
+             getAfter(inv).data.uses == get(inv).data.uses + 1;
+    }
+    // Invite side: only `uses` changes, by exactly +1, the code was open, and the
+    // caller's own member doc is born in this same write and names this code.
+    function redeemBump(code) {
+      let m = /databases/$(database)/documents/members/$(request.auth.uid);
+      return request.auth != null &&
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['uses']) &&
+             request.resource.data.uses == resource.data.uses + 1 &&
+             inviteOpen(resource.data) &&
+             !exists(m) && existsAfter(m) && getAfter(m).data.code == code;
+    }
+    // A moderator's new code: exact keys, 1..50 seats, starts unused, stamped as hers.
+    function validNewInvite(code) {
+      let d = request.resource.data;
+      return validCode(code) &&
+             d.keys().hasOnly(['maxUses', 'uses', 'createdBy', 'createdAt', 'expiresAt', 'note']) &&
+             d.keys().hasAll(['maxUses', 'uses', 'createdBy', 'createdAt']) &&
+             d.maxUses is int && d.maxUses >= 1 && d.maxUses <= 50 &&
+             d.uses == 0 && d.createdBy == request.auth.uid && d.createdAt == request.time &&
+             (d.get('expiresAt', null) == null || d.expiresAt is timestamp) &&
+             (d.get('note', null) == null || (d.note is string && d.note.size() <= 80));
+    }
+
+    // ---- Reactions (hug / been there / helpful), added 2026-10-09.
+    // Two halves written in ONE batch by Backend.setReaction() in web/backend.js:
+    //   1. a marker /userReactions/{uid}/marks/{markId} meaning "this mom pressed
+    //      reaction r here" (markId = postId_r, or postId_replyId_r for a reply);
+    //   2. the public counter reactions.{r} on the post (or reply) doc, +1 or -1.
+    // Each half is only allowed when the OTHER half happens in the same write, so a
+    // mom reacts at most once per reaction per post/reply, can only take back her
+    // own reaction, and can never move a count by more than 1 or on someone else's
+    // behalf (the marker path is always built from request.auth.uid).
+    function reactionIds() { return ['hug', 'been', 'helpful']; }
+    function myMark(markId) {
+      return /databases/$(database)/documents/userReactions/$(request.auth.uid)/marks/$(markId);
+    }
+    // Counter side: only `reactions` changes, exactly one known reaction id moves
+    // by exactly +1 (and her marker appears) or -1 (and her marker disappears).
+    function reactionBump(markPrefix) {
+      let before = resource.data.get('reactions', {});
+      let after = request.resource.data.get('reactions', {});
+      let changed = after.diff(before).affectedKeys();
+      // A rules Set can't be indexed, so name the (single) changed id explicitly.
+      let r = changed.hasAny(['hug']) ? 'hug'
+            : (changed.hasAny(['been']) ? 'been'
+            : (changed.hasAny(['helpful']) ? 'helpful' : '-'));
+      let nb = before.get(r, 0);
+      let na = after.get(r, 0);
+      let mark = myMark(markPrefix + '_' + r);
+      return request.auth != null &&
+             request.resource.data.diff(resource.data).affectedKeys().hasOnly(['reactions']) &&
+             after.keys().hasOnly(reactionIds()) &&
+             changed.size() == 1 && r in reactionIds() &&
+             ((na == nb + 1 && !exists(mark) && existsAfter(mark)) ||
+              (na == nb - 1 && nb > 0 && exists(mark) && !existsAfter(mark)));
+    }
+    // Marker side: the post/reply a marker points at, and "its counter for r moved
+    // by exactly d in this same write".
+    function markTarget(m) {
+      return m.get('reply', null) == null
+        ? /databases/$(database)/documents/posts/$(m.post)
+        : /databases/$(database)/documents/posts/$(m.post)/replies/$(m.reply);
+    }
+    function counterMoved(m, d) {
+      return getAfter(markTarget(m)).data.get('reactions', {}).get(m.r, 0) ==
+             get(markTarget(m)).data.get('reactions', {}).get(m.r, 0) + d;
+    }
+    function validMark(markId, m) {
+      return m.keys().hasOnly(['post', 'reply', 'r', 'at']) &&
+             m.post is string && m.r in reactionIds() &&
+             (m.get('reply', null) == null || m.reply is string) &&
+             m.at == request.time &&
+             markId == (m.get('reply', null) == null ? m.post + '_' + m.r
+                                                     : m.post + '_' + m.reply + '_' + m.r);
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Anonymous authorship helpers (2026-10-12, see /postAuthors below).
+    // authorRecordOk: a {uid, createdAt} author record for `target` (a post or reply
+    // path) is being created by its author, in the same write as the brand-new
+    // anonymous target. isAnonAuthor: the doc being read/deleted is anonymous and
+    // the private author record at `record` names the signed-in mom.
+    function authorRecordOk(target) {
+      return request.auth != null &&
+             request.resource.data.keys().hasOnly(['uid', 'createdAt']) &&
+             request.resource.data.uid == request.auth.uid &&
+             request.resource.data.createdAt == request.time &&
+             !exists(target) && existsAfter(target) &&
+             getAfter(target).data.get('anon', false) == true;
+    }
+    function isAnonAuthor(record) {
+      return resource.data.get('anon', false) == true && get(record).data.uid == request.auth.uid;
+    }
+
+    match /moderators/{uid} {
+      // A signed-in mom may only check whether SHE is a moderator. Writes: never.
+      allow read: if request.auth != null && request.auth.uid == uid;
+      allow write: if false;
+    }
+
+    // ---- Invite codes. A signed-in non-member may `get` ONE invite by its exact
+    // code (to validate what she typed / the ?invite= link) but can never `list`
+    // them, so codes can't be enumerated. Only moderators list, create, edit
+    // (seats / note / expiry; "disable" = maxUses := uses) or delete them. The
+    // only non-moderator write is the +1 redemption bump (redeemBump).
+    match /invites/{code} {
+      allow get: if request.auth != null;
+      allow list: if isModerator();
+      allow create: if isModerator() && validNewInvite(code);
+      allow update: if (isModerator() &&
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['maxUses', 'note', 'expiresAt']) &&
+                        request.resource.data.maxUses is int &&
+                        request.resource.data.maxUses >= resource.data.uses &&
+                        request.resource.data.maxUses >= 0 &&
+                        request.resource.data.maxUses <= 50) ||
+                       redeemBump(code);
+      allow delete: if isModerator();
+    }
+
+    // Membership: she may read only her own doc (the app's gate check). Created only
+    // by redeeming a code (redeemedWith); never edited by a client. Moderators can
+    // read any (support) and delete one (revoke beta access).
+    match /members/{uid} {
+      allow get: if request.auth != null && (request.auth.uid == uid || isModerator());
+      allow create: if request.auth != null && request.auth.uid == uid &&
+                    request.resource.data.keys().hasOnly(['code', 'joinedAt']) &&
+                    request.resource.data.joinedAt == request.time &&
+                    redeemedWith(request.resource.data.code);
+      allow delete: if isModerator();
+    }
+    
+    // Owner-only: a profile holds her Google fullName + email, and the app only ever
+    // reads the signed-in mom's own doc (getProfile(u.uid)). The Privacy & Terms page
+    // promises other moms never see her email, so other moms must not read this.
+    // 2026-10-14 open beta: isMember() == signed in, so any Google-signed-in mom.
+    match /profiles/{uid} {
+      allow read: if (request.auth != null && request.auth.uid == uid && isMember()) || isModerator();
+      allow write: if request.auth != null && request.auth.uid == uid && isMember();
+    }
+
+    // A mom's own reaction markers: only she can read them (so her pressed state is
+    // right on every device) and only she can add/remove them -- never edit one.
+    match /userReactions/{uid}/marks/{markId} {
+      allow read: if request.auth != null && request.auth.uid == uid && isMember();
+      allow create: if request.auth != null && request.auth.uid == uid && isMember() &&
+                    validMark(markId, request.resource.data) &&
+                    counterMoved(request.resource.data, 1);
+      allow delete: if request.auth != null && request.auth.uid == uid && isMember() &&
+                    counterMoved(resource.data, -1);
+    }
+    
+    // Every read and write below needs isMember() (2026-10-14 open beta: any
+    // Google-signed-in mom; signed-out visitors are still denied).
+    match /posts/{postId} {
+      allow read: if isMember();
+      // Anonymous posts must not carry an author name, enforced here as well as in
+      // the client, so a modified client can't leak a mom's name on an anon post.
+      // 2026-10-12: they must not carry her uid either (any signed-in mom can read
+      // posts, so a uid would link "Anonymous mom" to her named posts). An anon post
+      // has NO uid key and is created in the same batch as its private author record
+      // /postAuthors/{postId} {uid} (moderator-only, see below). Named posts keep uid.
+      // Only known keys, so no other per-mom id can ride along on a post.
+      // New posts start with no reaction counts (they only move via reactionBump).
+      allow create: if isMember() &&
+                    request.resource.data.keys().hasOnly(['uid', 'author', 'anon', 'circle', 'title', 'body', 'meta', 'hue', 'createdAt', 'replyCount', 'intent', 'photo']) &&
+                    request.resource.data.body is string &&
+                    request.resource.data.get('intent', null) in ['vent', 'advice', 'experience', null] &&
+                    request.resource.data.body.size() <= 4000 &&
+                    request.resource.data.get('title', '') is string &&
+                    request.resource.data.get('title', '').size() <= 300 &&
+                    // Optional attached photo (2026-10-31): a JPEG data URL only, capped
+                    // well under Firestore's 1 MiB doc limit; never editable afterwards.
+                    (!('photo' in request.resource.data) ||
+                     (request.resource.data.photo is string &&
+                      request.resource.data.photo.size() <= 300000 &&
+                      request.resource.data.photo.matches('^data:image/jpeg;base64,[A-Za-z0-9+/=]+$'))) &&
+                    (request.resource.data.get('anon', false) == true
+                      ? (!('uid' in request.resource.data) &&
+                         request.resource.data.get('author', null) == null &&
+                         getAfter(/databases/$(database)/documents/postAuthors/$(postId)).data.uid == request.auth.uid)
+                      : request.resource.data.uid == request.auth.uid) &&
+                    request.resource.data.get('replyCount', 0) == 0 &&
+                    !('reactions' in request.resource.data);
+      // Any signed-in mom may bump replyCount by exactly +1 when she replies
+      // (client uses updateDoc(increment(1))); no other field may change.
+      // The other allowed update: one reaction count +-1 together with her marker.
+      allow update: if isMember() && ((
+                    request.resource.data.diff(resource.data).affectedKeys().hasOnly(['replyCount']) &&
+                    request.resource.data.replyCount == resource.data.get('replyCount', 0) + 1) ||
+                    reactionBump(postId) ||
+                    (
+                      (isModerator() || resource.data.get('uid', null) == request.auth.uid || isAnonAuthor(/databases/$(database)/documents/postAuthors/$(postId))) &&
+                      request.resource.data.diff(resource.data).affectedKeys().hasOnly(['body', 'title', 'editedAt']) &&
+                      request.resource.data.get('body', '') is string &&
+                      request.resource.data.get('body', '').size() <= 4000 &&
+                      request.resource.data.get('title', '') is string &&
+                      request.resource.data.get('title', '').size() <= 300 &&
+                      (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['editedAt']) ||
+                       (request.resource.data.editedAt is timestamp || request.resource.data.editedAt is number))
+                    ));
+      // The author may delete her own post; a moderator may delete any post. For an
+      // anon post "her own" is proven by the private author record.
+      allow delete: if isMember() && ((isModerator() || resource.data.get('uid', null) == request.auth.uid) ||
+                    isAnonAuthor(/databases/$(database)/documents/postAuthors/$(postId)));
+
+      match /replies/{replyId} {
+        allow read: if isMember();
+        allow create: if isMember() &&
+                      request.resource.data.keys().hasOnly(['uid', 'author', 'anon', 'body', 'hue', 'createdAt']) &&
+                      request.resource.data.body is string &&
+                      request.resource.data.body.size() <= 4000 &&
+                      (request.resource.data.get('anon', false) == true
+                        ? (!('uid' in request.resource.data) &&
+                           request.resource.data.get('author', null) == null &&
+                           getAfter(/databases/$(database)/documents/postAuthors/$(postId)/replies/$(replyId)).data.uid == request.auth.uid)
+                        : request.resource.data.uid == request.auth.uid) &&
+                      !('reactions' in request.resource.data);
+        allow update: if isMember() && (reactionBump(postId + '_' + replyId) ||
+                      (
+                        (isModerator() || resource.data.get('uid', null) == request.auth.uid || isAnonAuthor(/databases/$(database)/documents/postAuthors/$(postId)/replies/$(replyId))) &&
+                        request.resource.data.diff(resource.data).affectedKeys().hasOnly(['body', 'editedAt']) &&
+                        request.resource.data.get('body', '') is string &&
+                        request.resource.data.get('body', '').size() <= 4000 &&
+                        (!request.resource.data.diff(resource.data).affectedKeys().hasAny(['editedAt']) ||
+                         (request.resource.data.editedAt is timestamp || request.resource.data.editedAt is number))
+                      ));
+        allow delete: if isMember() && ((isModerator() || resource.data.get('uid', null) == request.auth.uid) ||
+                      isAnonAuthor(/databases/$(database)/documents/postAuthors/$(postId)/replies/$(replyId)));
+      }
+    }
+
+    // ---- Private authorship of ANONYMOUS posts/replies (added 2026-10-12).
+    // /postAuthors/{postId} and /postAuthors/{postId}/replies/{replyId} hold {uid,
+    // createdAt}. Created ONLY in the same batch as a brand-new anon post/reply (the
+    // target must not exist before and must exist, anonymous, after), so a mom can
+    // only ever record herself as the author of her own new post. Never updated.
+    // Readable by moderators (so a reported anon post can be traced) and by the
+    // author herself (it is her own uid); never by other moms. The author may clear
+    // it once her post is gone; moderators may delete it. (Helpers authorRecordOk /
+    // isAnonAuthor are defined at the top, next to the other helpers.)
+    match /postAuthors/{postId} {
+      allow create: if isMember() && authorRecordOk(/databases/$(database)/documents/posts/$(postId));
+      allow read: if isModerator() || (request.auth != null && resource.data.uid == request.auth.uid);
+      allow delete: if isModerator() || (request.auth != null && resource.data.uid == request.auth.uid &&
+                    !existsAfter(/databases/$(database)/documents/posts/$(postId)));
+
+      match /replies/{replyId} {
+        allow create: if isMember() && authorRecordOk(/databases/$(database)/documents/posts/$(postId)/replies/$(replyId));
+        allow read: if isModerator() || (request.auth != null && resource.data.uid == request.auth.uid);
+        allow delete: if isModerator() || (request.auth != null && resource.data.uid == request.auth.uid &&
+                      !existsAfter(/databases/$(database)/documents/posts/$(postId)/replies/$(replyId)));
+      }
+    }
+    
+    match /waitlist/{uid} {
+      allow create, update: if request.auth != null && request.auth.uid == uid &&
+                            request.resource.data.keys().hasOnly(['uid', 'name', 'city', 'note', 'createdAt']) &&
+                            request.resource.data.name is string && request.resource.data.name.size() > 0 && request.resource.data.name.size() <= 50 &&
+                            request.resource.data.city is string && request.resource.data.city.size() <= 50 &&
+                            request.resource.data.note is string && request.resource.data.note.size() <= 100 &&
+                            request.resource.data.createdAt == request.time;
+      allow read, delete: if isModerator();
+    }
+
+    // Reports: any signed-in mom can file one (the reporter can't be forged); only
+    // moderators can read them or delete them (dismiss / clean up after a removal).
+    match /reports/{reportId} {
+      allow create: if isMember() &&
+                    request.resource.data.reporterUid == request.auth.uid;
+      allow read, delete: if isModerator();
+    }
+
+    // Feedback ("Send feedback" button): NOT behind the beta gate (2026-10-12), so a
+    // signed-in mom without a code can still write to us. Any signed-in mom can send a note as herself
+    // (uid can't be spoofed), with exactly these keys, 1-1000 chars of text and a
+    // known kind (or none). Nobody but a moderator can read it; no one can edit or
+    // delete it from the app (moderators clean up in the Firebase console).
+    match /feedback/{feedbackId} {
+      allow create: if request.auth != null &&
+                    request.resource.data.uid == request.auth.uid &&
+                    request.resource.data.keys().hasOnly(['uid', 'text', 'kind', 'contactOk', 'page', 'ua', 'createdAt']) &&
+                    request.resource.data.text is string &&
+                    request.resource.data.text.size() >= 1 &&
+                    request.resource.data.text.size() <= 1000 &&
+                    request.resource.data.get('kind', null) in ['idea', 'bug', 'unsafe', 'other', null] &&
+                    request.resource.data.get('contactOk', false) is bool &&
+                    request.resource.data.get('page', '') is string &&
+                    request.resource.data.get('page', '').size() <= 200 &&
+                    request.resource.data.get('ua', '') is string &&
+                    request.resource.data.get('ua', '').size() <= 300 &&
+                    request.resource.data.createdAt == request.time;
+      allow read: if isModerator();
+    }
+  }
+}
